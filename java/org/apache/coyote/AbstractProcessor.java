@@ -28,6 +28,7 @@ import java.util.concurrent.locks.Lock;
 import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.ServletConnection;
 
+import org.apache.tomcat.InstanceManager;
 import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.buf.MessageBytes;
@@ -546,6 +547,10 @@ public abstract class AbstractProcessor extends AbstractProcessorLight implement
 
             // Servlet 3.0 asynchronous support
             case ASYNC_START: {
+                if (isUpgrade()) {
+                    // Upgrade and async can't be mixed. startAsync() is not permitted once upgrade() has been called.
+                    throw new IllegalStateException(sm.getString("abstractProcessor.asyncAfterUpgrade"));
+                }
                 asyncStateMachine.asyncStart((AsyncContextCallback) param);
                 break;
             }
@@ -651,7 +656,16 @@ public abstract class AbstractProcessor extends AbstractProcessorLight implement
 
             // Servlet 3.1 HTTP Upgrade
             case UPGRADE: {
-                doHttpUpgrade((UpgradeToken) param);
+                UpgradeToken upgradeToken = (UpgradeToken) param;
+                try {
+                    validateUpgrade();
+                    // This will fail if the protocol does not support HTTP upgrade
+                    doHttpUpgrade(upgradeToken);
+                } catch (RuntimeException | Error e) {
+                    // The handler has been created but nothing will use it so it needs to be destroyed
+                    destroyUpgradeHandler(upgradeToken);
+                    throw e;
+                }
                 break;
             }
 
@@ -1040,6 +1054,44 @@ public abstract class AbstractProcessor extends AbstractProcessorLight implement
     protected void doHttpUpgrade(UpgradeToken upgradeToken) {
         // Should never happen
         throw new UnsupportedOperationException(sm.getString("abstractProcessor.httpupgrade.notsupported"));
+    }
+
+
+    /*
+     * The same checks that HttpServletRequest.upgrade() makes before it creates the HttpUpgradeHandler. They are made
+     * here as well so that an upgrade that is not permitted is rejected, and its handler destroyed, by the connector.
+     */
+    private void validateUpgrade() {
+        if (isUpgrade()) {
+            throw new IllegalStateException(sm.getString("abstractProcessor.upgradeAfterUpgrade"));
+        }
+        /*
+         * Upgrade is permitted while asynchronous processing is in progress. The upgrade completes the asynchronous
+         * processing so it must be requested before AsyncContext.complete() or AsyncContext.dispatch() is called.
+         */
+        if (asyncStateMachine.isCompleting() || asyncStateMachine.isAsyncDispatching()) {
+            throw new IllegalStateException(sm.getString("abstractProcessor.upgradeAfterAsyncEnd"));
+        }
+        // An error has occurred (e.g. AsyncListener.onError() is being called) so upgrading is no longer appropriate
+        if (asyncStateMachine.isAsyncError()) {
+            throw new IllegalStateException(sm.getString("abstractProcessor.upgradeAfterAsyncError"));
+        }
+        if (response.isCommitted()) {
+            throw new IllegalStateException(sm.getString("abstractProcessor.upgradeAfterCommit"));
+        }
+    }
+
+
+    private void destroyUpgradeHandler(UpgradeToken upgradeToken) {
+        InstanceManager instanceManager = upgradeToken.getInstanceManager();
+        if (instanceManager != null) {
+            try {
+                instanceManager.destroyInstance(upgradeToken.getHttpUpgradeHandler());
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                getLog().warn(sm.getString("abstractProcessor.upgradeHandlerDestroyFail"), t);
+            }
+        }
     }
 
 
